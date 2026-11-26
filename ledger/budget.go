@@ -22,13 +22,19 @@ func (b Budget) Validate() error {
 	return nil
 }
 
-var budgets = make(map[string]Budget)
-
 func SetBudget(b Budget) error {
 	if err := b.Validate(); err != nil {
 		return err
 	}
-	budgets[b.Category] = b
+
+	_, err := DB.Exec("INSERT INTO budgets (category, limit_amount) "+
+		"VALUES ($1, $2) "+
+		"ON CONFLICT(category) DO UPDATE SET limit_amount = EXCLUDED.limit_amount",
+		b.Category, b.Limit)
+	if err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -49,10 +55,25 @@ func LoadBudgets(r io.Reader) error {
 	return nil
 }
 
-func ListBudgets() []Budget {
-	budgetsList := make([]Budget, 0, len(budgets))
-	for _, budget := range budgets {
-		budgetsList = append(budgetsList, budget)
+func ListBudgets() ([]Budget, error) {
+	rows, err := DB.Query("SELECT category, limit_amount FROM budgets ORDER BY category")
+	if err != nil {
+		return nil, err
 	}
-	return budgetsList
+	defer rows.Close()
+
+	budgetsList := make([]Budget, 0)
+	for rows.Next() {
+		var b Budget
+		if err := rows.Scan(&b.Category, &b.Limit); err != nil {
+			return nil, err
+		}
+		budgetsList = append(budgetsList, b)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return budgetsList, nil
 }

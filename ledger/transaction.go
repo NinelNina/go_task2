@@ -49,6 +49,25 @@ func AddTransaction(tx Transaction) error {
 	return nil
 }
 
-func ListTransactions() []Transaction {
-	return transactions
+func ListTransactions() ([]Transaction, error) {
+	rows, err := DB.Query("SELECT id, amount, category, description, date FROM expenses ORDER BY date DESC, id DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	transactionsList := make([]Transaction, 0)
+	for rows.Next() {
+		var t Transaction
+		if err := rows.Scan(&t.ID, &t.Amount, &t.Category, &t.Description, &t.Date); err != nil {
+			return nil, err
+		}
+		transactionsList = append(transactionsList, t)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return transactionsList, nil
 }
