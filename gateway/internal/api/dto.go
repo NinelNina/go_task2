@@ -30,6 +30,13 @@ type BudgetResponse struct {
 	Limit    float64 `json:"limit"`
 }
 
+type ReportSummaryResponse struct {
+	From       string             `json:"from"`
+	To         string             `json:"to"`
+	Total      float64            `json:"total"`
+	ByCategory map[string]float64 `json:"by_category"`
+}
+
 func ToTransaction(tReq CreateTransactionRequest) (ledger.Transaction, error) {
 	parsedDate, err := time.Parse("2006-01-02", tReq.Date)
 	if err != nil {
@@ -65,5 +72,14 @@ func FromBudget(b ledger.Budget) BudgetResponse {
 	return BudgetResponse{
 		Category: b.Category,
 		Limit:    b.Limit,
+	}
+}
+
+func FromReportSummary(s ledger.ReportSummary) ReportSummaryResponse {
+	return ReportSummaryResponse{
+		From:       s.From,
+		To:         s.To,
+		Total:      s.Total,
+		ByCategory: s.ByCategory,
 	}
 }

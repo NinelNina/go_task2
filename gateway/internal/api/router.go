@@ -16,6 +16,7 @@ func NewRouter() http.Handler {
 	mux.HandleFunc("GET /api/transactions", ListTransactions)
 	mux.HandleFunc("POST /api/budgets", CreateBudget)
 	mux.HandleFunc("GET /api/budgets", ListBudgets)
+	mux.HandleFunc("GET /api/reports/summary", GetReportSummary)
 
 	return Logging(mux)
 }

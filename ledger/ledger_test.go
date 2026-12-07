@@ -1,10 +1,44 @@
 package ledger
 
 import (
+	"database/sql"
 	"errors"
+	"os"
 	"testing"
 	"time"
 )
+
+// openTestDB подключает тесты к отдельной базе из TEST_DATABASE_URL.
+// Без переменной тест пропускается, чтобы unit-тесты не требовали PostgreSQL.
+func openTestDB(t *testing.T) {
+	t.Helper()
+
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL is not set; skipping PostgreSQL integration test")
+	}
+
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open() error = %v", err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		t.Fatalf("db.Ping() error = %v", err)
+	}
+	if _, err := db.Exec("TRUNCATE budgets, expenses RESTART IDENTITY"); err != nil {
+		_ = db.Close()
+		t.Fatalf("prepare test DB (did you apply goose migrations?): %v", err)
+	}
+
+	previous := DB
+	DB = db
+	t.Cleanup(func() {
+		_, _ = db.Exec("TRUNCATE budgets, expenses RESTART IDENTITY")
+		DB = previous
+		_ = db.Close()
+	})
+}
 
 func TestTransactionValidate(t *testing.T) {
 	t.Parallel()
@@ -57,8 +91,7 @@ func TestBudgetValidate(t *testing.T) {
 }
 
 func TestBudgetLimit(t *testing.T) {
-	Reset()
-	t.Cleanup(Reset)
+	openTestDB(t)
 
 	wantErr := ErrBudgetExceeded
 	if err := SetBudget(Budget{Category: "еда", Limit: 5000}); err != nil {
@@ -85,8 +118,11 @@ func TestBudgetLimit(t *testing.T) {
 		t.Errorf("AddTransaction() error = %v, wantErr %v", err, wantErr)
 	}
 
-	txLen := len(ListTransactions())
-	if txLen != 1 {
-		t.Errorf("AddTransaction() len(ListTransactions()) = %v, want %v", txLen, 1)
+	txs, err := ListTransactions()
+	if err != nil {
+		t.Fatalf("ListTransactions() error = %v", err)
+	}
+	if len(txs) != 1 {
+		t.Errorf("len(ListTransactions()) = %v, want %v", len(txs), 1)
 	}
 }

@@ -41,7 +41,7 @@ func InitDB() error {
 	DB.SetMaxOpenConns(10)
 	DB.SetMaxIdleConns(5)
 
-	if err := DB.Ping(); err != nil {
+	if err = DB.Ping(); err != nil {
 		return fmt.Errorf("DB does not response: %w", err)
 	}
 

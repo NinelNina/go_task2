@@ -6,6 +6,7 @@ import (
 	"ledger"
 	"log"
 	"net/http"
+	"time"
 )
 
 func CreateTransaction(w http.ResponseWriter, r *http.Request) {
@@ -38,13 +39,22 @@ func CreateTransaction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	txs := ledger.ListTransactions()
-	created := txs[len(txs)-1]
+	txs, err := ledger.ListTransactions()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	created := txs[0]
 	writeJSON(w, http.StatusCreated, FromTransaction(created))
 }
 
-func ListTransactions(w http.ResponseWriter, r *http.Request)  {
-	txs := ledger.ListTransactions()
+func ListTransactions(w http.ResponseWriter, r *http.Request) {
+	txs, err := ledger.ListTransactions()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
 	resp := make([]TransactionResponse, 0, len(txs))
 
 	for _, tx := range txs {
@@ -78,14 +88,19 @@ func CreateBudget(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, FromBudget(b))
 }
 
-func ListBudgets(w http.ResponseWriter, r *http.Request)  {
-	budgets := ledger.ListBudgets()
+func ListBudgets(w http.ResponseWriter, r *http.Request) {
+	budgets, err := ledger.ListBudgets()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
 	resp := make([]BudgetResponse, 0, len(budgets))
 
 	for _, budget := range budgets {
 		resp = append(resp, FromBudget(budget))
 	}
-	
+
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -99,4 +114,28 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func GetReportSummary(w http.ResponseWriter, r *http.Request) {
+	var from = r.URL.Query().Get("from")
+	var to = r.URL.Query().Get("to")
+	_, err := time.Parse("2006-01-02", from)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_, err = time.Parse("2006-01-02", to)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	summary, err := ledger.GetReportSummary(r.Context(), from, to)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	resp := FromReportSummary(summary)
+
+	writeJSON(w, http.StatusOK, resp)
 }

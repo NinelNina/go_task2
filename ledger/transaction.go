@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"database/sql"
 	"errors"
 	"time"
 )
@@ -25,27 +26,32 @@ func (tx Transaction) Validate() error {
 	return nil
 }
 
-var transactions []Transaction
-
 func AddTransaction(tx Transaction) error {
 	if err := tx.Validate(); err != nil {
 		return err
 	}
-	budget, exists := budgets[tx.Category]
-	if exists {
-		expensesAmount := tx.Amount
-		for _, transaction := range transactions {
-			if transaction.Category == tx.Category {
-				expensesAmount += transaction.Amount
-			}
+
+	var limit float64
+	err := DB.QueryRow("SELECT limit_amount FROM budgets WHERE category = $1", tx.Category).Scan(&limit)
+	if err == nil {
+		var spent float64
+		err = DB.QueryRow("SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE category = $1", tx.Category).Scan(&spent)
+		if err != nil {
+			return err
 		}
-		if expensesAmount > budget.Limit {
+		spent += tx.Amount
+		if spent > limit {
 			return ErrBudgetExceeded
 		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = DB.Exec("INSERT INTO expenses (amount, category, description, date) VALUES ($1, $2, $3, $4)", tx.Amount, tx.Category, tx.Description, tx.Date)
+
+	if err != nil {
+		return err
 	}
 
-	tx.ID = len(transactions) + 1
-	transactions = append(transactions, tx)
 	return nil
 }
 
