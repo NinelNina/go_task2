@@ -219,24 +219,3 @@ curl -sS -i "http://localhost:8080/api/reports/summary?from=2026-01-01"
 ```
 
 Вернётся `400 Bad Request` с сообщением парсера даты в поле `error`, потому что параметр `to` отсутствует.
-
-## Проверка в Windows PowerShell
-
-В PowerShell `curl` — псевдоним `Invoke-WebRequest`, поэтому используйте `curl.exe` или Git Bash/WSL. JSON с двойными кавычками в PowerShell удобнее передавать из файла:
-
-```powershell
-$body = '{"amount":450,"category":"food","description":"lunch","date":"2026-12-07"}'
-[System.IO.File]::WriteAllText("$env:TEMP\tx.json", $body, (New-Object System.Text.UTF8Encoding($false)))
-curl.exe -sS -X POST http://localhost:8080/api/transactions `
-  -H "Content-Type: application/json" `
-  --data-binary "@$env:TEMP\tx.json"
-```
-
-Переменные окружения в PowerShell:
-
-```powershell
-$env:DATABASE_URL = "postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable"
-$env:REDIS_ADDR = "localhost:6379"
-$env:REDIS_DB = "0"
-$env:REDIS_PASSWORD = ""
-```
