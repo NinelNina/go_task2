@@ -1,15 +1,31 @@
 # Gateway
 
-`gateway` — HTTP-слой приложения на `:8080`. Он принимает REST-запросы, валидирует DTO и вызывает функции модуля `ledger`.
+`gateway` — HTTP-слой приложения на `:8080`. Он принимает REST-запросы, валидирует DTO и вызывает методы `service.Service` из модуля `ledger`.
 
 ## Что изменилось
 
-Набор HTTP-эндпойнтов остался прежним:
+Прежние HTTP-эндпойнты сохранены:
 
 * `POST /api/transactions`, `GET /api/transactions`;
 * `POST /api/budgets`, `GET /api/budgets`.
 
-Gateway по-прежнему не хранит данные сам и обращается к тем же функциям Ledger. Изменился слой хранения внутри Ledger: вместо памяти — **PostgreSQL**. Поэтому транзакции и бюджеты сохраняются после перезапуска Gateway. Дополнительно добавлен эндпойнт сводного отчёта `GET /api/reports/summary`, который кэшируется в **Redis** на 30 секунд.
+Дополнительно есть `GET /api/reports/summary`.
+
+Gateway по-прежнему не хранит данные сам, но теперь не вызывает пакетные функции Ledger напрямую. На старте он получает готовый `service.Service` из фабрики `app.New(ctx)` и передаёт его в `api.NewRouter`. Обработчики зависят только от интерфейса сервиса и не импортируют `database/sql`, `pgx` или пакеты репозиториев. Данные хранятся в **PostgreSQL**, а сводный отчёт `GET /api/reports/summary` кэшируется в **Redis** на 30 секунд.
+
+## Инициализация
+
+```go
+svc, closeFn, err := app.New(context.Background())
+if err != nil {
+	log.Fatalf("Failed to initialize Ledger: %v", err)
+}
+defer closeFn()
+
+http.ListenAndServe(":8080", api.NewRouter(svc))
+```
+
+`app.New` читает переменные окружения, открывает PostgreSQL, проверяет соединение через `PingContext(ctx)`, создаёт клиент Redis, собирает репозитории и сервис. Миграции фабрика не выполняет — их нужно применить заранее через Goose.
 
 ## Подготовка инфраструктуры
 

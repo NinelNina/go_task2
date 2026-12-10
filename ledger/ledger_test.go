@@ -1,43 +1,89 @@
 package ledger
 
 import (
-	"database/sql"
+	"context"
 	"errors"
-	"os"
+	"ledger/domain"
+	"ledger/service"
 	"testing"
 	"time"
 )
 
-// openTestDB подключает тесты к отдельной базе из TEST_DATABASE_URL.
-// Без переменной тест пропускается, чтобы unit-тесты не требовали PostgreSQL.
-func openTestDB(t *testing.T) {
-	t.Helper()
+type testBudgetRepository struct {
+	budgets map[string]domain.Budget
+}
 
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL is not set; skipping PostgreSQL integration test")
+func newTestBudgetRepository() *testBudgetRepository {
+	return &testBudgetRepository{budgets: make(map[string]domain.Budget)}
+}
+
+func (r *testBudgetRepository) Upsert(_ context.Context, budget domain.Budget) error {
+	r.budgets[budget.Category] = budget
+	return nil
+}
+
+func (r *testBudgetRepository) GetByCategory(_ context.Context, category string) (domain.Budget, error) {
+	budget, ok := r.budgets[category]
+	if !ok {
+		return domain.Budget{}, domain.ErrNotFound
 	}
+	return budget, nil
+}
 
-	db, err := sql.Open("pgx", dsn)
+func (r *testBudgetRepository) List(_ context.Context) ([]domain.Budget, error) {
+	budgets := make([]domain.Budget, 0, len(r.budgets))
+	for _, budget := range r.budgets {
+		budgets = append(budgets, budget)
+	}
+	return budgets, nil
+}
+
+type testExpenseRepository struct {
+	transactions []domain.Transaction
+	nextID       int
+}
+
+func (r *testExpenseRepository) Add(_ context.Context, transaction domain.Transaction) (domain.Transaction, error) {
+	r.nextID++
+	transaction.ID = r.nextID
+	r.transactions = append(r.transactions, transaction)
+	return transaction, nil
+}
+
+func (r *testExpenseRepository) List(_ context.Context) ([]domain.Transaction, error) {
+	result := make([]domain.Transaction, len(r.transactions))
+	copy(result, r.transactions)
+	return result, nil
+}
+
+func (r *testExpenseRepository) SumByCategory(_ context.Context, category string) (float64, error) {
+	var sum float64
+	for _, transaction := range r.transactions {
+		if transaction.Category == category {
+			sum += transaction.Amount
+		}
+	}
+	return sum, nil
+}
+
+func (r *testExpenseRepository) SumByCategoryBetween(_ context.Context, from, to string) (map[string]float64, error) {
+	fromDate, err := time.Parse("2006-01-02", from)
 	if err != nil {
-		t.Fatalf("sql.Open() error = %v", err)
+		return nil, err
 	}
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		t.Fatalf("db.Ping() error = %v", err)
-	}
-	if _, err := db.Exec("TRUNCATE budgets, expenses RESTART IDENTITY"); err != nil {
-		_ = db.Close()
-		t.Fatalf("prepare test DB (did you apply goose migrations?): %v", err)
+	toDate, err := time.Parse("2006-01-02", to)
+	if err != nil {
+		return nil, err
 	}
 
-	previous := DB
-	DB = db
-	t.Cleanup(func() {
-		_, _ = db.Exec("TRUNCATE budgets, expenses RESTART IDENTITY")
-		DB = previous
-		_ = db.Close()
-	})
+	sums := make(map[string]float64)
+	for _, transaction := range r.transactions {
+		if transaction.Date.Before(fromDate) || transaction.Date.After(toDate) {
+			continue
+		}
+		sums[transaction.Category] += transaction.Amount
+	}
+	return sums, nil
 }
 
 func TestTransactionValidate(t *testing.T) {
@@ -45,13 +91,13 @@ func TestTransactionValidate(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		tx      Transaction
+		tx      domain.Transaction
 		wantErr bool
 	}{
-		{name: "valid", tx: Transaction{Amount: 100, Category: "еда"}, wantErr: false},
-		{name: "zero amount", tx: Transaction{Amount: 0, Category: "еда"}, wantErr: true},
-		{name: "negative amount", tx: Transaction{Amount: -100, Category: "еда"}, wantErr: true},
-		{name: "empty category", tx: Transaction{Amount: 100, Category: ""}, wantErr: true},
+		{name: "valid", tx: domain.Transaction{Amount: 100, Category: "еда"}, wantErr: false},
+		{name: "zero amount", tx: domain.Transaction{Amount: 0, Category: "еда"}, wantErr: true},
+		{name: "negative amount", tx: domain.Transaction{Amount: -100, Category: "еда"}, wantErr: true},
+		{name: "empty category", tx: domain.Transaction{Amount: 100, Category: ""}, wantErr: true},
 	}
 
 	for _, tc := range tests {
@@ -70,19 +116,19 @@ func TestBudgetValidate(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		b       Budget
+		budget  domain.Budget
 		wantErr bool
 	}{
-		{name: "valid", b: Budget{Limit: 100, Category: "еда"}, wantErr: false},
-		{name: "zero limit", b: Budget{Limit: 0, Category: "еда"}, wantErr: true},
-		{name: "negative limit", b: Budget{Limit: -100, Category: "еда"}, wantErr: true},
-		{name: "empty category", b: Budget{Limit: 100, Category: ""}, wantErr: true},
+		{name: "valid", budget: domain.Budget{Limit: 100, Category: "еда"}, wantErr: false},
+		{name: "zero limit", budget: domain.Budget{Limit: 0, Category: "еда"}, wantErr: true},
+		{name: "negative limit", budget: domain.Budget{Limit: -100, Category: "еда"}, wantErr: true},
+		{name: "empty category", budget: domain.Budget{Limit: 100, Category: ""}, wantErr: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := tc.b.Validate()
+			err := tc.budget.Validate()
 			if (err != nil) != tc.wantErr {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -91,14 +137,14 @@ func TestBudgetValidate(t *testing.T) {
 }
 
 func TestBudgetLimit(t *testing.T) {
-	openTestDB(t)
+	svc := service.New(newTestBudgetRepository(), &testExpenseRepository{}, nil)
+	ctx := context.Background()
 
-	wantErr := ErrBudgetExceeded
-	if err := SetBudget(Budget{Category: "еда", Limit: 5000}); err != nil {
+	if err := svc.SetBudget(ctx, service.Budget{Category: "еда", Limit: 5000}); err != nil {
 		t.Fatalf("SetBudget() error = %v", err)
 	}
 
-	if err := AddTransaction(Transaction{
+	if _, err := svc.AddTransaction(ctx, service.Transaction{
 		Amount:      3000,
 		Category:    "еда",
 		Description: "транзакция",
@@ -107,22 +153,21 @@ func TestBudgetLimit(t *testing.T) {
 		t.Fatalf("first AddTransaction() error = %v", err)
 	}
 
-	err := AddTransaction(Transaction{
+	_, err := svc.AddTransaction(ctx, service.Transaction{
 		Amount:      2500,
 		Category:    "еда",
 		Description: "транзакция",
 		Date:        time.Now(),
 	})
-
-	if !errors.Is(err, wantErr) {
-		t.Errorf("AddTransaction() error = %v, wantErr %v", err, wantErr)
+	if !errors.Is(err, service.ErrBudgetExceeded) {
+		t.Errorf("AddTransaction() error = %v, wantErr %v", err, service.ErrBudgetExceeded)
 	}
 
-	txs, err := ListTransactions()
+	transactions, err := svc.ListTransactions(ctx)
 	if err != nil {
 		t.Fatalf("ListTransactions() error = %v", err)
 	}
-	if len(txs) != 1 {
-		t.Errorf("len(ListTransactions()) = %v, want %v", len(txs), 1)
+	if len(transactions) != 1 {
+		t.Errorf("len(ListTransactions()) = %v, want %v", len(transactions), 1)
 	}
 }

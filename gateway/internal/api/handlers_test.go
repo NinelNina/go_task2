@@ -1,53 +1,102 @@
 package api
 
 import (
-	"database/sql"
+	"context"
 	"encoding/json"
-	"ledger"
+	"ledger/service"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
-// setupTestDB подключает HTTP-тесты к отдельной базе из TEST_DATABASE_URL.
-// Без переменной тесты пропускаются, чтобы не требовать PostgreSQL в unit-окружении.
-func setupTestDB(t *testing.T) {
-	t.Helper()
+type fakeService struct {
+	budgets      map[string]service.Budget
+	transactions []service.Transaction
+	nextID       int
+}
 
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL is not set; skipping PostgreSQL integration test")
+func newFakeService() *fakeService {
+	return &fakeService{budgets: make(map[string]service.Budget)}
+}
+
+func (s *fakeService) SetBudget(_ context.Context, budget service.Budget) error {
+	if err := budget.Validate(); err != nil {
+		return err
+	}
+	s.budgets[budget.Category] = budget
+	return nil
+}
+
+func (s *fakeService) ListBudgets(_ context.Context) ([]service.Budget, error) {
+	budgets := make([]service.Budget, 0, len(s.budgets))
+	for _, budget := range s.budgets {
+		budgets = append(budgets, budget)
+	}
+	sort.Slice(budgets, func(i, j int) bool { return budgets[i].Category < budgets[j].Category })
+	return budgets, nil
+}
+
+func (s *fakeService) AddTransaction(_ context.Context, transaction service.Transaction) (service.Transaction, error) {
+	if err := transaction.Validate(); err != nil {
+		return service.Transaction{}, err
+	}
+	if budget, ok := s.budgets[transaction.Category]; ok {
+		var spent float64
+		for _, existing := range s.transactions {
+			if existing.Category == transaction.Category {
+				spent += existing.Amount
+			}
+		}
+		if spent+transaction.Amount > budget.Limit {
+			return service.Transaction{}, service.ErrBudgetExceeded
+		}
 	}
 
-	db, err := sql.Open("pgx", dsn)
+	s.nextID++
+	transaction.ID = s.nextID
+	s.transactions = append(s.transactions, transaction)
+	return transaction, nil
+}
+
+func (s *fakeService) ListTransactions(_ context.Context) ([]service.Transaction, error) {
+	result := make([]service.Transaction, len(s.transactions))
+	copy(result, s.transactions)
+	return result, nil
+}
+
+func (s *fakeService) GetReportSummary(_ context.Context, from, to string) (service.ReportSummary, error) {
+	fromDate, err := time.Parse("2006-01-02", from)
 	if err != nil {
-		t.Fatalf("sql.Open() error = %v", err)
+		return service.ReportSummary{}, err
 	}
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		t.Fatalf("db.Ping() error = %v", err)
-	}
-	if _, err := db.Exec("TRUNCATE budgets, expenses RESTART IDENTITY"); err != nil {
-		_ = db.Close()
-		t.Fatalf("prepare test DB (did you apply goose migrations?): %v", err)
+	toDate, err := time.Parse("2006-01-02", to)
+	if err != nil {
+		return service.ReportSummary{}, err
 	}
 
-	previous := ledger.DB
-	ledger.DB = db
-	t.Cleanup(func() {
-		_, _ = db.Exec("TRUNCATE budgets, expenses RESTART IDENTITY")
-		ledger.DB = previous
-		_ = db.Close()
-	})
+	summary := service.ReportSummary{
+		From:       from,
+		To:         to,
+		ByCategory: make(map[string]float64),
+	}
+	for _, transaction := range s.transactions {
+		if transaction.Date.Before(fromDate) || transaction.Date.After(toDate) {
+			continue
+		}
+		summary.ByCategory[transaction.Category] += transaction.Amount
+		summary.Total += transaction.Amount
+	}
+	return summary, nil
 }
 
 func TestBudgetsAPI(t *testing.T) {
-	setupTestDB(t)
+	svc := newFakeService()
 
 	t.Run("create", func(t *testing.T) {
-		rec := doRequest(http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
+		rec := doRequest(t, svc, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
 
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("POST /api/budgets error = %v", rec.Code)
@@ -70,7 +119,7 @@ func TestBudgetsAPI(t *testing.T) {
 	})
 
 	t.Run("list", func(t *testing.T) {
-		rec := doRequest(http.MethodGet, "/api/budgets", "")
+		rec := doRequest(t, svc, http.MethodGet, "/api/budgets", "")
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/budgets error = %v", rec.Code)
@@ -95,7 +144,7 @@ func TestBudgetsAPI(t *testing.T) {
 	})
 
 	t.Run("bad_json", func(t *testing.T) {
-		rec := doRequest(http.MethodPost, "/api/budgets", `{oops`)
+		rec := doRequest(t, svc, http.MethodPost, "/api/budgets", `{oops`)
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("status = %v, want %v", rec.Code, http.StatusBadRequest)
@@ -113,7 +162,7 @@ func TestBudgetsAPI(t *testing.T) {
 	})
 
 	t.Run("invalid_limit", func(t *testing.T) {
-		rec := doRequest(http.MethodPost, "/api/budgets", `{"category":"еда","limit":0}`)
+		rec := doRequest(t, svc, http.MethodPost, "/api/budgets", `{"category":"еда","limit":0}`)
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("POST /api/budgets error = %v", rec.Code)
@@ -132,15 +181,15 @@ func TestBudgetsAPI(t *testing.T) {
 }
 
 func TestTransactionsAPI(t *testing.T) {
-	setupTestDB(t)
+	svc := newFakeService()
 
-	rec := doRequest(http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
+	rec := doRequest(t, svc, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("POST /api/budgets error = %v", rec.Code)
 	}
 
 	t.Run("ok", func(t *testing.T) {
-		rec := doRequest(http.MethodPost, "/api/transactions", `{"amount":3000,"category":"еда","date":"2026-10-29"}`)
+		rec := doRequest(t, svc, http.MethodPost, "/api/transactions", `{"amount":3000,"category":"еда","date":"2026-10-29"}`)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("POST /api/transactions error = %v", rec.Code)
 		}
@@ -164,7 +213,7 @@ func TestTransactionsAPI(t *testing.T) {
 	})
 
 	t.Run("list", func(t *testing.T) {
-		rec := doRequest(http.MethodGet, "/api/transactions", "")
+		rec := doRequest(t, svc, http.MethodGet, "/api/transactions", "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/transactions error = %v", rec.Code)
 		}
@@ -191,7 +240,7 @@ func TestTransactionsAPI(t *testing.T) {
 	})
 
 	t.Run("exceeded", func(t *testing.T) {
-		rec := doRequest(http.MethodPost, "/api/transactions", `{"amount":2500,"category":"еда","date":"2026-10-29"}`)
+		rec := doRequest(t, svc, http.MethodPost, "/api/transactions", `{"amount":2500,"category":"еда","date":"2026-10-29"}`)
 		if rec.Code != http.StatusConflict {
 			t.Fatalf("POST /api/transactions error = %v", rec.Code)
 		}
@@ -208,7 +257,7 @@ func TestTransactionsAPI(t *testing.T) {
 	})
 
 	t.Run("bad_json", func(t *testing.T) {
-		rec := doRequest(http.MethodPost, "/api/transactions", `{oops`)
+		rec := doRequest(t, svc, http.MethodPost, "/api/transactions", `{oops`)
 
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("status = %v, want %v", rec.Code, http.StatusBadRequest)
@@ -226,10 +275,11 @@ func TestTransactionsAPI(t *testing.T) {
 	})
 }
 
-func doRequest(method, path, body string) *httptest.ResponseRecorder {
+func doRequest(t *testing.T, svc service.Service, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	rec := httptest.NewRecorder()
-	NewRouter().ServeHTTP(rec, req)
+	NewRouter(svc).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -239,3 +289,5 @@ func checkContentType(t *testing.T, rec *httptest.ResponseRecorder) {
 		t.Errorf("Content-Type = %s; want application/json; charset=utf-8", rec.Header().Get("Content-Type"))
 	}
 }
+
+var _ service.Service = (*fakeService)(nil)

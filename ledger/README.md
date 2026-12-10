@@ -2,7 +2,38 @@
 
 `ledger` — Go-модуль с бизнес-логикой приложения: транзакции, бюджеты по категориям, валидация и сводные отчёты.
 
-Модуль не является самостоятельным HTTP-сервером: его импортирует **Gateway** и вызывает функции напрямую. Отдельная команда `cmd/ledger` нужна для проверки подключений к PostgreSQL и Redis.
+Модуль не является самостоятельным HTTP-сервером: **Gateway** получает экземпляр `service.Service` через фабрику `ledger/app` и вызывает методы сервиса. Отдельная команда `cmd/ledger` нужна для проверки подключений к PostgreSQL и Redis.
+
+## Слои
+
+```text
+ledger/
+├── domain/                         # сущности, валидация, ошибки и контракты
+│   ├── budget.go                   # Budget
+│   ├── transaction.go              # Transaction
+│   ├── errors.go                   # ErrBudgetExceeded, ErrNotFound
+│   └── contracts.go                # BudgetRepository, ExpenseRepository, ReportCache
+├── service/                        # интерфейс Service и бизнес-логика
+│   └── service.go
+├── internal/repository/pg/         # PostgreSQL-реализация контрактов
+│   ├── budget.go
+│   └── expense.go
+├── internal/repository/rediscache/ # Redis-реализация кэша отчётов
+│   └── report_cache.go
+├── app/                            # фабрика: env -> sql.DB/Redis -> сервис
+│   ├── app.go
+│   └── config.go
+├── cmd/ledger/main.go
+└── migrations/
+```
+
+* `domain` не импортирует `service`, репозитории, `database/sql`, Redis или HTTP.
+* `internal/repository/pg` реализует `domain.BudgetRepository` и `domain.ExpenseRepository`.
+* `internal/repository/rediscache` реализует `domain.ReportCache`.
+* `service` зависит только от доменных интерфейсов и не знает, PostgreSQL или Redis используется внутри.
+* `app` — единственное место, где создаются конкретные реализации и собирается сервис.
+
+Пакет `app` сделан публичным (не `internal`), потому что Gateway — отдельный Go-модуль и не может импортировать `internal`-пакеты Ledger. Сами репозитории остаются в `ledger/internal/...` и недоступны Gateway.
 
 ## Что теперь хранится где
 
@@ -182,11 +213,13 @@ Successfully connected to Redis
 
 Если вывод содержит ошибку:
 
-* `DB does not response` — PostgreSQL не запущен, неверны `DATABASE_URL`/`DB_*` или не создана база;
+* `PostgreSQL does not respond` — PostgreSQL не запущен, неверны `DATABASE_URL`/`DB_*` или не создана база;
 * `Redis does not respond` — не запущен Redis или неверен `REDIS_ADDR`;
 * `invalid REDIS_DB value` — `REDIS_DB` не является целым числом.
 
-Для работы HTTP API запускайте Gateway — он импортирует `ledger` и использует те же подключения (см. [../gateway/README.md](../gateway/README.md)).
+Команда использует ту же фабрику `app.New(ctx)`, что и Gateway: читает конфигурацию, открывает подключения, собирает репозитории и сервис, а затем закрывает ресурсы. Миграции фабрика не выполняет.
+
+Для работы HTTP API запускайте Gateway — он получает готовый `service.Service` из `app.New(ctx)` (см. [../gateway/README.md](../gateway/README.md)).
 
 ## 5. Кэш отчётов в Redis
 
@@ -225,14 +258,23 @@ docker exec cashapp-redis redis-cli TTL "report:summary:2026-01-01:2026-12-31"
 
 ## Бизнес-логика
 
-* `Transaction`: `ID`, `Amount`, `Category`, `Description`, `Date`. Валидация: `Amount > 0`, `Category` не пустая.
-* `Budget`: `Category`, `Limit`. Валидация: `Limit > 0`, `Category` не пустая.
-* `AddTransaction`:
+* `domain.Transaction`: `ID`, `Amount`, `Category`, `Description`, `Date`. Валидация: `Amount > 0`, `Category` не пустая.
+* `domain.Budget`: `Category`, `Limit`. Валидация: `Limit > 0`, `Category` не пустая.
+* `service.AddTransaction`:
   1. валидирует транзакцию;
-  2. если для категории задан бюджет, суммирует все траты этой категории (за всё время) и добавляет новую сумму;
-  3. при превышении лимита возвращает `ErrBudgetExceeded`, транзакция не сохраняется (Gateway отдаёт `409 Conflict`);
-  4. иначе вставляет запись в `expenses`.
-* `SetBudget` — `INSERT ... ON CONFLICT(category) DO UPDATE`, поэтому повторный запрос обновляет лимит.
-* `ListTransactions` — сортировка `date DESC, id DESC`.
-* `ListBudgets` — сортировка по `category`.
-* `LoadBudgets(io.Reader)` — читает JSON-массив бюджетов и сохраняет каждый через `SetBudget` (формат — `budgets.json`).
+  2. через `BudgetRepository.GetByCategory` проверяет, задан ли бюджет; `domain.ErrNotFound` означает, что лимита нет;
+  3. через `ExpenseRepository.SumByCategory` суммирует все траты категории (за всё время) и добавляет новую сумму;
+  4. при превышении лимита возвращает `domain.ErrBudgetExceeded`, транзакция не сохраняется (Gateway отдаёт `409 Conflict`);
+  5. иначе вызывает `ExpenseRepository.Add`; PostgreSQL возвращает `id` через `RETURNING id`, и сервис возвращает созданную транзакцию.
+* `service.SetBudget` валидирует бюджет и вызывает `BudgetRepository.Upsert` — `INSERT ... ON CONFLICT(category) DO UPDATE`, поэтому повторный запрос обновляет лимит.
+* `service.ListTransactions` вызывает `ExpenseRepository.List` — сортировка `date DESC, id DESC`.
+* `service.ListBudgets` вызывает `BudgetRepository.List` — сортировка по `category`.
+* `service.GetReportSummary` читает/пишет `ReportCache`, а при промахе вызывает `ExpenseRepository.SumByCategoryBetween`.
+
+## Тесты
+
+```bash
+go test gateway/... ledger/...
+```
+
+Тесты домена и сервиса используют fake-репозитории, поэтому PostgreSQL и Redis для них не нужны. Проверяются валидация и правило превышения бюджета.

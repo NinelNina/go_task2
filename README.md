@@ -2,15 +2,33 @@
 
 Учебный проект на Go из двух модулей в одном репозитории:
 
-* **Gateway** — HTTP-сервер (REST API) на `:8080`. Принимает клиентские запросы и вызывает функции модуля `ledger`.
-* **Ledger** — бизнес-логика: транзакции, бюджеты по категориям, валидация и сводные отчёты. Раньше данные хранились в памяти, теперь — в **PostgreSQL**, а отчёты кэшируются в **Redis**.
+* **Gateway** — HTTP-сервер (REST API) на `:8080`. Принимает клиентские запросы и вызывает методы сервиса Ledger.
+* **Ledger** — доменная логика, сервисный слой, репозитории PostgreSQL/Redis и фабрика сборки. Данные хранятся в **PostgreSQL**, отчёты кэшируются в **Redis**.
 
-## Что изменилось
+## Слои Ledger
 
-* Транзакции и бюджеты хранятся в PostgreSQL (таблицы `expenses` и `budgets`), а не в срезах и `map` в памяти. Данные переживают перезапуск Gateway.
-* Сводный отчёт `GET /api/reports/summary` считается SQL-запросом и кэшируется в Redis на короткий TTL — **30 секунд**. Повторный запрос с теми же `from`/`to` не обращается к PostgreSQL.
-* Gateway по-прежнему обращается к тем же HTTP-эндпойнтам (`/api/transactions`, `/api/budgets`), контракт API не менялся. Изменился только слой хранения внутри Ledger: вместо памяти — PostgreSQL. Дополнительно появился эндпойнт отчёта.
-* Схема БД версионируется миграциями [Goose](https://github.com/pressly/goose).
+| Слой | Пакет | Ответственность |
+|------|-------|-----------------|
+| Домен | `ledger/domain` | Сущности `Budget` и `Transaction`, их валидация, ошибки и интерфейсы репозиториев/кэша |
+| Сервис | `ledger/service` | Интерфейс `Service`, бизнес-правило бюджета, кэширование отчётов |
+| Репозитории | `ledger/internal/repository/pg`, `ledger/internal/repository/rediscache` | SQL-запросы к PostgreSQL и работа с Redis |
+| Сборка | `ledger/app` | Чтение env, подключение к PostgreSQL/Redis, создание репозиториев и сервиса |
+| HTTP | `gateway/internal/api` | DTO, обработчики и маршруты; знает только интерфейс `service.Service` |
+
+Направление зависимостей:
+
+```text
+Gateway ──> service.Service <── app (фабрика)
+                │                  │
+                v                  v
+             domain <── repository/pg, repository/rediscache
+```
+
+* `domain` не зависит от репозиториев, Redis и HTTP.
+* `repository/*` реализует доменные интерфейсы и не знает про Gateway.
+* `service` зависит только от доменных интерфейсов, а не от PostgreSQL/Redis.
+* `app` — единственное место, где выбираются конкретные реализации.
+* Gateway импортирует только `ledger/app` (фабрику) и `ledger/service` (интерфейс и типы), но не `database/sql`, `pgx` или `repository/*`.
 
 ## Структура проекта
 
@@ -18,32 +36,66 @@
 go_task2/
 ├── go.work                       # рабочее пространство с модулями gateway и ledger
 ├── docker-compose.yml            # PostgreSQL 16 и Redis для локального запуска
-├── gateway/                      # HTTP-слой
+├── gateway/
 │   ├── README.md                 # запуск Gateway, API и cURL-примеры
 │   ├── go.mod
-│   ├── main.go                   # подключение к PostgreSQL/Redis и запуск :8080
+│   ├── main.go                   # app.New(ctx) -> api.NewRouter(svc)
 │   └── internal/api/
-│       ├── dto.go                # DTO запросов/ответов
-│       ├── handlers.go           # обработчики эндпойнтов
-│       ├── handlers_test.go      # HTTP-тесты (httptest)
+│       ├── dto.go                # DTO и преобразования в типы сервиса
+│       ├── handlers.go           # Handler{svc service.Service}
+│       ├── handlers_test.go      # HTTP-тесты с fake-сервисом
 │       ├── middleware.go         # логирование запросов
-│       └── router.go             # маршруты /api/... + /ping
-├── ledger/                       # бизнес-логика (библиотека)
-│   ├── README.md                 # БД, миграции Goose, PostgreSQL и Redis
+│       └── router.go             # NewRouter(svc service.Service)
+├── ledger/
+│   ├── README.md                 # БД, миграции, архитектура и запуск
 │   ├── go.mod
-│   ├── db.go                     # подключение к PostgreSQL (pgx)
-│   ├── redis.go                  # подключение к Redis
-│   ├── budget.go                 # Budget, SetBudget, ListBudgets, LoadBudgets
-│   ├── transaction.go            # Transaction, AddTransaction, ListTransactions
-│   ├── report.go                 # GetReportSummary + кэш в Redis
-│   ├── validatable.go            # интерфейс Validatable, CheckValid
-│   ├── ledger_test.go            # тесты валидации/бюджета
-│   ├── cmd/ledger/main.go        # проверка подключений к PostgreSQL и Redis
+│   ├── ledger_test.go            # тесты валидации и правила бюджета
+│   ├── domain/
+│   │   ├── budget.go             # Budget и Validate
+│   │   ├── transaction.go        # Transaction и Validate
+│   │   ├── errors.go             # ErrBudgetExceeded, ErrNotFound
+│   │   └── contracts.go          # BudgetRepository, ExpenseRepository, ReportCache
+│   ├── service/
+│   │   └── service.go            # Service, реализация, правило бюджета, кэш отчёта
+│   ├── internal/repository/
+│   │   ├── pg/
+│   │   │   ├── budget.go         # upsert, GetByCategory, List
+│   │   │   └── expense.go        # Add (RETURNING id), List, SumByCategory, SumByCategoryBetween
+│   │   └── rediscache/
+│   │       └── report_cache.go   # JSON-кэш отчёта с TTL
+│   ├── app/
+│   │   ├── app.go                # New(ctx) (service.Service, closeFn, error)
+│   │   └── config.go             # DATABASE_URL/DB_* и REDIS_*
+│   ├── cmd/ledger/main.go        # проверка подключений через фабрику
 │   └── migrations/
 │       └── 20261113151541_init_tables.sql
 ├── .gitignore
 └── README.md                     # этот файл
 ```
+
+## Инициализация в Gateway
+
+Gateway не создаёт подключения к БД и не знает про репозитории. Он вызывает одну фабрику и получает готовый интерфейс сервиса:
+
+```go
+svc, closeFn, err := app.New(context.Background())
+if err != nil {
+	log.Fatalf("Failed to initialize Ledger: %v", err)
+}
+defer closeFn()
+
+http.ListenAndServe(":8080", api.NewRouter(svc))
+```
+
+`app.New`:
+
+1. читает `DATABASE_URL` (или fallback `DB_*`) и `REDIS_ADDR`/`REDIS_DB`/`REDIS_PASSWORD`;
+2. открывает `sql.DB` и делает `PingContext` с переданным `context.Context`;
+3. создаёт клиент Redis и проверяет соединение;
+4. собирает `pg.BudgetRepository`, `pg.ExpenseRepository` и `rediscache.ReportCache`;
+5. возвращает `service.Service`, функцию закрытия ресурсов и ошибку.
+
+Миграции внутри фабрики **не выполняются** — их применяют отдельно через Goose.
 
 ## Быстрый старт
 
@@ -95,7 +147,7 @@ Successfully connected to Redis
 2026/12/07 15:54:29 Gateway listening on :8080
 ```
 
-> Gateway не читает файл `.env` — переменные должны быть заданы в окружении. Ledger-проверка `go run ./cmd/ledger` умеет читать `ledger/.env`.
+> Gateway не читает файл `.env` — переменные должны быть заданы в окружении. Проверка `go run ./cmd/ledger` из каталога `ledger` умеет читать `ledger/.env`.
 
 ### 4. Проверить API
 
@@ -109,28 +161,18 @@ curl "http://localhost:8080/api/reports/summary?from=2026-01-01&to=2026-12-31"
 
 ## Тесты
 
-Без `TEST_DATABASE_URL` интеграционные тесты PostgreSQL пропускаются, а тесты валидации выполняются:
+Тесты домена, сервиса и HTTP-слоя используют fake-репозитории и fake-сервис, поэтому PostgreSQL и Redis для них не нужны:
 
 ```bash
 go test gateway/... ledger/...
 ```
 
-Для полного прогона создайте **отдельную** тестовую базу (тесты очищают таблицы `budgets` и `expenses`):
-
-```bash
-docker exec postgres_cashapp psql -U postgres -c "CREATE DATABASE cashapp_test;"
-
-export TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/cashapp_test?sslmode=disable"
-goose -dir ledger/migrations postgres "$TEST_DATABASE_URL" up
-go test -p 1 gateway/... ledger/... -v
-```
-
-Флаг `-p 1` обязателен для интеграционного прогона: пакеты `gateway/internal/api` и `ledger` используют одну тестовую базу, а по умолчанию `go test` запускает пакеты параллельно, и они мешали бы друг другу.
+Проверяются валидация сущностей, правило превышения бюджета, коды ответов, `Content-Type` и формат ошибок.
 
 ## Документация по сервисам
 
 * [gateway/README.md](gateway/README.md) — запуск, переменные окружения, таблица эндпойнтов, cURL-примеры и проверка кэша.
-* [ledger/README.md](ledger/README.md) — создание БД, миграции Goose, настройка PostgreSQL/Redis, модель данных и TTL кэша.
+* [ledger/README.md](ledger/README.md) — создание БД, миграции Goose, слои, настройка PostgreSQL/Redis и TTL кэша.
 
 ## Требования
 

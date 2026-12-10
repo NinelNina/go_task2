@@ -1,7 +1,8 @@
 package main
 
 import (
-	"ledger"
+	"context"
+	"ledger/app"
 	"log"
 
 	"github.com/joho/godotenv"
@@ -10,14 +11,11 @@ import (
 func main() {
 	_ = godotenv.Load()
 
-	if err := ledger.InitDB(); err != nil {
-		log.Fatalf("Не удалось подключиться к базе данных: %v", err)
+	_, closeFn, err := app.New(context.Background())
+	if err != nil {
+		log.Fatalf("Не удалось инициализировать Ledger: %v", err)
 	}
-	defer ledger.DB.Close()
-
-	if err := ledger.InitRedis(); err != nil {
-		log.Fatalf("Не удалось подключиться к Redis: %v", err)
+	if err := closeFn(); err != nil {
+		log.Printf("Не удалось закрыть ресурсы Ledger: %v", err)
 	}
-	defer ledger.RDB.Close()
-
 }

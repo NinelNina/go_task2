@@ -1,7 +1,7 @@
 package api
 
 import (
-	"ledger"
+	"ledger/service"
 	"time"
 )
 
@@ -37,13 +37,13 @@ type ReportSummaryResponse struct {
 	ByCategory map[string]float64 `json:"by_category"`
 }
 
-func ToTransaction(tReq CreateTransactionRequest) (ledger.Transaction, error) {
+func ToTransaction(tReq CreateTransactionRequest) (service.Transaction, error) {
 	parsedDate, err := time.Parse("2006-01-02", tReq.Date)
 	if err != nil {
-		return ledger.Transaction{}, err
+		return service.Transaction{}, err
 	}
 
-	return ledger.Transaction{
+	return service.Transaction{
 		Category:    tReq.Category,
 		Amount:      tReq.Amount,
 		Description: tReq.Description,
@@ -51,7 +51,7 @@ func ToTransaction(tReq CreateTransactionRequest) (ledger.Transaction, error) {
 	}, nil
 }
 
-func FromTransaction(t ledger.Transaction) TransactionResponse {
+func FromTransaction(t service.Transaction) TransactionResponse {
 	return TransactionResponse{
 		ID:          t.ID,
 		Amount:      t.Amount,
@@ -61,21 +61,21 @@ func FromTransaction(t ledger.Transaction) TransactionResponse {
 	}
 }
 
-func ToBudget(bReq CreateBudgetRequest) ledger.Budget {
-	return ledger.Budget{
+func ToBudget(bReq CreateBudgetRequest) service.Budget {
+	return service.Budget{
 		Category: bReq.Category,
 		Limit:    bReq.Limit,
 	}
 }
 
-func FromBudget(b ledger.Budget) BudgetResponse {
+func FromBudget(b service.Budget) BudgetResponse {
 	return BudgetResponse{
 		Category: b.Category,
 		Limit:    b.Limit,
 	}
 }
 
-func FromReportSummary(s ledger.ReportSummary) ReportSummaryResponse {
+func FromReportSummary(s service.ReportSummary) ReportSummaryResponse {
 	return ReportSummaryResponse{
 		From:       s.From,
 		To:         s.To,
